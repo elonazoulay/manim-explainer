@@ -85,6 +85,28 @@ def cmd_add(args: argparse.Namespace, cfg: Config) -> None:
     print(f"Added: {filename}")
 
 
+def cmd_list(args: argparse.Namespace, cfg: Config) -> None:
+    base = cfg.base_dir
+    if not base.exists():
+        print("No topics found. Run 'explainer init <topic>' to get started.")
+        return
+
+    topics = []
+    for manifest_path in sorted(base.rglob("manifest.json")):
+        topic_dir = manifest_path.parent
+        rel = topic_dir.relative_to(base)
+        learnings_dir = topic_dir / "learnings"
+        count = len(list(learnings_dir.glob("*.md"))) if learnings_dir.exists() else 0
+        topics.append((str(rel), count))
+
+    if not topics:
+        print("No topics found.")
+        return
+
+    for path, count in topics:
+        print(f"  {path}  ({count} learnings)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="explainer", description="Manim Explainer")
     sub = parser.add_subparsers(dest="command")
@@ -98,6 +120,8 @@ def main() -> None:
     p_add.add_argument("--source", default="manual", choices=["session", "file", "url", "manual"])
     p_add.add_argument("--tags", default="", help="Comma-separated tags")
 
+    p_list = sub.add_parser("list", help="List topics")
+
     args = parser.parse_args()
     cfg = Config()
 
@@ -105,6 +129,8 @@ def main() -> None:
         cmd_init(args, cfg)
     elif args.command == "add":
         cmd_add(args, cfg)
+    elif args.command == "list":
+        cmd_list(args, cfg)
     else:
         parser.print_help()
 
