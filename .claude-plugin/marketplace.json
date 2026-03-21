@@ -1,0 +1,14 @@
+{
+  "name": "manim-explainer",
+  "owner": {
+    "name": "elonazoulay"
+  },
+  "plugins": [
+    {
+      "name": "manim-explainer",
+      "source": "./",
+      "version": "0.1.0",
+      "description": "Evolving knowledge base that renders as narrated Manim explainer videos"
+    }
+  ]
+}
