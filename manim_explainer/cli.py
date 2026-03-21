@@ -11,6 +11,14 @@ import frontmatter as fm
 
 from manim_explainer.config import Config
 from manim_explainer.models import Manifest
+from manim_explainer.pipeline.collect import collect_learnings
+from manim_explainer.pipeline.scriptgen import generate_script
+from manim_explainer.pipeline.script_parser import parse_script
+from manim_explainer.pipeline.scenegen import generate_scene_code
+from manim_explainer.pipeline.render import render_scene
+from manim_explainer.pipeline.audio import generate_audio
+from manim_explainer.pipeline.composite import composite_scene, concatenate_scenes
+from manim_explainer.pipeline.freshness import is_fresh
 
 
 def _slugify(text: str) -> str:
@@ -107,6 +115,184 @@ def cmd_list(args: argparse.Namespace, cfg: Config) -> None:
         print(f"  {path}  ({count} learnings)")
 
 
+def _load_manifest(topic_dir: Path) -> dict:
+    return json.loads((topic_dir / "manifest.json").read_text())
+
+
+def cmd_preview(args: argparse.Namespace, cfg: Config) -> None:
+    topic_dir = cfg.topic_dir(args.topic)
+    if not (topic_dir / "manifest.json").exists():
+        print(f"Topic not found: {args.topic}")
+        return
+
+    force = getattr(args, "force", False)
+    learnings_dir = topic_dir / "learnings"
+    script_path = topic_dir / "scripts" / "script.md"
+    learning_files = sorted(learnings_dir.glob("*.md"))
+
+    if not learning_files:
+        print("No learnings found. Use 'explainer add' first.")
+        return
+
+    if not force and is_fresh(script_path, learning_files):
+        print(f"Script is up to date: {script_path}")
+        return
+
+    learnings = collect_learnings(learnings_dir)
+    manifest = _load_manifest(topic_dir)
+    model = manifest.get("model") or cfg.deepseek_model
+
+    print("Generating script...")
+    script_text = generate_script(
+        learnings,
+        api_key=cfg.deepseek_api_key,
+        model=model,
+        base_url=cfg.deepseek_base_url,
+    )
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_text(script_text)
+    print(f"Script written: {script_path}")
+
+
+def cmd_generate(args: argparse.Namespace, cfg: Config) -> None:
+    topic_dir = cfg.topic_dir(args.topic)
+    if not (topic_dir / "manifest.json").exists():
+        print(f"Topic not found: {args.topic}")
+        return
+
+    force = getattr(args, "force", False)
+    manifest = _load_manifest(topic_dir)
+    quality = args.quality or manifest.get("quality", "draft")
+    model = manifest.get("model") or cfg.deepseek_model
+    voice = manifest.get("voice", "af_heart")
+
+    # Step 1-2: Collect and generate script (reuse preview logic)
+    args_preview = argparse.Namespace(topic=args.topic, force=force)
+    cmd_preview(args_preview, cfg)
+
+    script_path = topic_dir / "scripts" / "script.md"
+    if not script_path.exists():
+        print("No script generated. Aborting.")
+        return
+
+    script_text = script_path.read_text()
+    sections = parse_script(script_text)
+    if not sections:
+        print("No scenes found in script. Check script format.")
+        return
+
+    scenes_dir = topic_dir / "scenes"
+    video_dir = topic_dir / "media" / "video"
+    audio_dir = topic_dir / "media" / "audio"
+    final_dir = topic_dir / "media" / "final"
+    skipped = []
+
+    # Step 3: Generate scene code
+    for section in sections:
+        scene_file = scenes_dir / f"scene_{section.number:02d}.py"
+        if not force and is_fresh(scene_file, [script_path]):
+            continue
+        print(f"Generating scene {section.number}: {section.title}...")
+        try:
+            code = generate_scene_code(
+                section, api_key=cfg.deepseek_api_key, model=model, base_url=cfg.deepseek_base_url,
+            )
+            scene_file.write_text(code)
+        except Exception as e:
+            print(f"  Warning: failed to generate scene {section.number}: {e}")
+            skipped.append(section.number)
+
+    # Step 4: Render scenes
+    rendered_videos = {}
+    for section in sections:
+        if section.number in skipped:
+            continue
+        scene_file = scenes_dir / f"scene_{section.number:02d}.py"
+        video_out = video_dir / f"scene_{section.number:02d}.mp4"
+        if not scene_file.exists():
+            continue
+        if not force and is_fresh(video_out, [scene_file]):
+            rendered_videos[section.number] = video_out
+            continue
+        print(f"Rendering scene {section.number}...")
+        rr = render_scene(scene_file, video_dir, quality=quality)
+        if rr.ok:
+            if rr.path != video_out:
+                import shutil
+                shutil.copy2(rr.path, video_out)
+            rendered_videos[section.number] = video_out
+        else:
+            print(f"  Render failed, retrying with fix...")
+            try:
+                fixed = generate_scene_code(
+                    section, api_key=cfg.deepseek_api_key, model=model, base_url=cfg.deepseek_base_url,
+                    error_context=rr.error,
+                )
+                scene_file.write_text(fixed)
+                rr2 = render_scene(scene_file, video_dir, quality=quality)
+                if rr2.ok:
+                    if rr2.path != video_out:
+                        import shutil
+                        shutil.copy2(rr2.path, video_out)
+                    rendered_videos[section.number] = video_out
+                else:
+                    print(f"  Warning: scene {section.number} skipped after retry failure")
+                    skipped.append(section.number)
+            except Exception as e:
+                print(f"  Warning: retry failed for scene {section.number}: {e}")
+                skipped.append(section.number)
+
+    # Step 5: Generate audio
+    audio_files = {}
+    for section in sections:
+        if section.number in skipped:
+            continue
+        audio_out = audio_dir / f"scene_{section.number:02d}.wav"
+        if not force and is_fresh(audio_out, [script_path]):
+            audio_files[section.number] = audio_out
+            continue
+        print(f"Generating audio for scene {section.number}...")
+        try:
+            result = generate_audio(section.narration, audio_out, voice=voice)
+            if result:
+                audio_files[section.number] = result
+            else:
+                print(f"  Warning: no audio generated for scene {section.number}")
+                skipped.append(section.number)
+        except Exception as e:
+            print(f"  Warning: TTS failed for scene {section.number}: {e}")
+            skipped.append(section.number)
+
+    # Step 6: Composite
+    combined_clips = []
+    for section in sections:
+        if section.number in skipped:
+            continue
+        video = rendered_videos.get(section.number)
+        audio = audio_files.get(section.number)
+        if not video or not audio:
+            continue
+        combined = final_dir / f"combined_{section.number:02d}.mp4"
+        print(f"Compositing scene {section.number}...")
+        result = composite_scene(video, audio, combined)
+        if result:
+            combined_clips.append(result)
+        else:
+            skipped.append(section.number)
+
+    if combined_clips:
+        topic_slug = Path(args.topic).name
+        final_output = final_dir / f"{topic_slug}.mp4"
+        print("Concatenating final video...")
+        concatenate_scenes(combined_clips, final_output)
+        print(f"Done! Final video: {final_output}")
+    else:
+        print("No scenes rendered successfully.")
+
+    if skipped:
+        print(f"Skipped scenes: {sorted(set(skipped))}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="explainer", description="Manim Explainer")
     sub = parser.add_subparsers(dest="command")
@@ -122,6 +308,15 @@ def main() -> None:
 
     p_list = sub.add_parser("list", help="List topics")
 
+    p_preview = sub.add_parser("preview", help="Generate script only")
+    p_preview.add_argument("topic")
+    p_preview.add_argument("--force", action="store_true")
+
+    p_gen = sub.add_parser("generate", help="Full pipeline")
+    p_gen.add_argument("topic")
+    p_gen.add_argument("--quality", choices=["draft", "final"], default=None)
+    p_gen.add_argument("--force", action="store_true")
+
     args = parser.parse_args()
     cfg = Config()
 
@@ -131,6 +326,10 @@ def main() -> None:
         cmd_add(args, cfg)
     elif args.command == "list":
         cmd_list(args, cfg)
+    elif args.command == "preview":
+        cmd_preview(args, cfg)
+    elif args.command == "generate":
+        cmd_generate(args, cfg)
     else:
         parser.print_help()
 
