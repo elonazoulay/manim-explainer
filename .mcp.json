@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "deepseek": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "deepseek-mcp-server"
+      ],
+      "env": {}
+    }
+  }
+}
