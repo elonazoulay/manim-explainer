@@ -34,13 +34,44 @@ def test_preview_generates_script(mock_deepseek, tmp_path, monkeypatch):
     assert "## Scene 1" in script_path.read_text()
 
 
+@patch("manim_explainer.pipeline.audio.KPipeline")
+@patch("manim_explainer.pipeline.audio.sf")
+@patch("manim_explainer.pipeline.scenegen._call_deepseek")
+@patch("manim_explainer.pipeline.scriptgen._call_deepseek")
+def test_generate_slides_default(mock_script, mock_scene, mock_sf, mock_tts, tmp_path, monkeypatch):
+    """Default generate produces HTML slides without invoking Manim (code-type section)."""
+    import numpy as np
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    run_cli(["init", "test"], monkeypatch)
+    note = tmp_path / "note.md"
+    note.write_text("Hello world example")
+    run_cli(["add", "test", str(note)], monkeypatch)
+    mock_script.return_value = FAKE_SCRIPT  # [code: ...] section — no Manim needed
+    mock_scene.return_value = FAKE_MANIM
+
+    mock_pipeline = MagicMock()
+    mock_tts.return_value = mock_pipeline
+    mock_pipeline.return_value = [MagicMock(audios=[np.zeros(24000, dtype=np.float32)])]
+
+    run_cli(["generate", "test"], monkeypatch)
+
+    slides = tmp_path / ".local" / "manim-explainer" / "test" / "media" / "slides" / "index.html"
+    assert slides.exists(), "slides/index.html should be created"
+    content = slides.read_text()
+    assert "1. Basics" in content
+    assert mock_script.called
+    assert mock_scene.called
+
+
 @patch("manim_explainer.pipeline.render.subprocess.run")
 @patch("manim_explainer.pipeline.audio.KPipeline")
 @patch("manim_explainer.pipeline.audio.sf")
 @patch("manim_explainer.pipeline.composite.subprocess.run")
 @patch("manim_explainer.pipeline.scenegen._call_deepseek")
 @patch("manim_explainer.pipeline.scriptgen._call_deepseek")
-def test_generate_full_pipeline(mock_script, mock_scene, mock_ffmpeg, mock_sf, mock_tts, mock_render, tmp_path, monkeypatch):
+def test_generate_with_video_flag(mock_script, mock_scene, mock_ffmpeg, mock_sf, mock_tts, mock_render, tmp_path, monkeypatch):
+    """--video flag runs full video pipeline and links from slides."""
     import numpy as np
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
@@ -57,7 +88,6 @@ def test_generate_full_pipeline(mock_script, mock_scene, mock_ffmpeg, mock_sf, m
             video_dir.mkdir(parents=True, exist_ok=True)
             (video_dir / "Scene01.mp4").touch()
         elif cmd[0] == "ffmpeg":
-            # Find the output path (last argument)
             out = Path(cmd[-1])
             out.parent.mkdir(parents=True, exist_ok=True)
             out.touch()
@@ -68,9 +98,10 @@ def test_generate_full_pipeline(mock_script, mock_scene, mock_ffmpeg, mock_sf, m
     mock_tts.return_value = mock_pipeline
     mock_pipeline.return_value = [MagicMock(audios=[np.zeros(24000, dtype=np.float32)])]
 
-    run_cli(["generate", "test"], monkeypatch)
-    assert mock_script.called
-    assert mock_scene.called
+    run_cli(["generate", "test", "--video"], monkeypatch)
+
+    slides = tmp_path / ".local" / "manim-explainer" / "test" / "media" / "slides" / "index.html"
+    assert slides.exists()
     assert mock_render.called
 
 

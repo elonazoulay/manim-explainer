@@ -1,6 +1,6 @@
 from unittest.mock import patch, MagicMock
 from pathlib import Path
-from manim_explainer.pipeline.render import render_scene, find_scene_class_name, RenderResult
+from manim_explainer.pipeline.render import render_scene, render_still, find_scene_class_name, RenderResult, StillResult
 
 
 def test_find_scene_class_name():
@@ -51,3 +51,29 @@ def test_render_scene_final_quality(mock_run, tmp_path):
     render_scene(scene_file, output_dir, quality="final")
     call_args = mock_run.call_args[0][0]
     assert "-qh" in call_args
+
+
+@patch("manim_explainer.pipeline.render.subprocess.run")
+def test_render_still_success(mock_run, tmp_path):
+    scene_file = tmp_path / "scene_01.py"
+    scene_file.write_text("from manim import *\nclass Scene01(Scene):\n    def construct(self):\n        pass")
+    output_dir = tmp_path / "images"
+    output_dir.mkdir()
+    mock_run.return_value = MagicMock(returncode=0, stderr="")
+    png = output_dir / "Scene01.png"
+    png.touch()
+    sr = render_still(scene_file, output_dir)
+    assert sr.ok
+    assert "--save_last_frame" in mock_run.call_args[0][0]
+
+
+@patch("manim_explainer.pipeline.render.subprocess.run")
+def test_render_still_failure(mock_run, tmp_path):
+    scene_file = tmp_path / "scene_01.py"
+    scene_file.write_text("from manim import *\nclass Scene01(Scene):\n    def construct(self):\n        pass")
+    output_dir = tmp_path / "images"
+    output_dir.mkdir()
+    mock_run.return_value = MagicMock(returncode=1, stderr="SyntaxError")
+    sr = render_still(scene_file, output_dir)
+    assert not sr.ok
+    assert "SyntaxError" in sr.error

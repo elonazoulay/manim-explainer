@@ -15,10 +15,11 @@ from manim_explainer.pipeline.collect import collect_learnings
 from manim_explainer.pipeline.scriptgen import generate_script
 from manim_explainer.pipeline.script_parser import parse_script
 from manim_explainer.pipeline.scenegen import generate_scene_code
-from manim_explainer.pipeline.render import render_scene
+from manim_explainer.pipeline.render import render_scene, render_still
 from manim_explainer.pipeline.audio import generate_audio
 from manim_explainer.pipeline.composite import composite_scene, concatenate_scenes
 from manim_explainer.pipeline.freshness import is_fresh
+from manim_explainer.pipeline.slides import build_slides, needs_manim_render
 
 
 def _slugify(text: str) -> str:
@@ -52,6 +53,8 @@ def cmd_init(args: argparse.Namespace, cfg: Config) -> None:
         "scripts",
         "scenes",
         "media/audio",
+        "media/images",
+        "media/slides",
         "media/video",
         "media/final",
     ]:
@@ -161,12 +164,15 @@ def cmd_generate(args: argparse.Namespace, cfg: Config) -> None:
         return
 
     force = getattr(args, "force", False)
+    with_video = getattr(args, "video", False)
     manifest = _load_manifest(topic_dir)
     quality = args.quality or manifest.get("quality", "draft")
     model = manifest.get("model") or cfg.deepseek_model
     voice = manifest.get("voice", "af_heart")
+    topic_name = manifest.get("name", Path(args.topic).name)
+    topic_slug = Path(args.topic).name
 
-    # Step 1-2: Collect and generate script (reuse preview logic)
+    # Step 1-2: Generate script
     args_preview = argparse.Namespace(topic=args.topic, force=force)
     cmd_preview(args_preview, cfg)
 
@@ -175,75 +181,83 @@ def cmd_generate(args: argparse.Namespace, cfg: Config) -> None:
         print("No script generated. Aborting.")
         return
 
-    script_text = script_path.read_text()
-    sections = parse_script(script_text)
+    sections = parse_script(script_path.read_text())
     if not sections:
         print("No scenes found in script. Check script format.")
         return
 
     scenes_dir = topic_dir / "scenes"
-    video_dir = topic_dir / "media" / "video"
+    images_dir = topic_dir / "media" / "images"
     audio_dir = topic_dir / "media" / "audio"
+    slides_dir = topic_dir / "media" / "slides"
+    video_dir = topic_dir / "media" / "video"
     final_dir = topic_dir / "media" / "final"
-    skipped = []
+    for d in [images_dir, audio_dir, slides_dir, video_dir, final_dir]:
+        d.mkdir(parents=True, exist_ok=True)
 
-    # Step 3: Generate scene code
+    skipped: list[int] = []
+
+    # Step 3: Generate scene code (for all sections — used both for Manim and as code display)
+    scene_codes: dict[int, str] = {}
     for section in sections:
         scene_file = scenes_dir / f"scene_{section.number:02d}.py"
-        if not force and is_fresh(scene_file, [script_path]):
+        if not force and is_fresh(scene_file, [script_path]) and scene_file.exists():
+            scene_codes[section.number] = scene_file.read_text()
             continue
-        print(f"Generating scene {section.number}: {section.title}...")
+        print(f"Generating scene code {section.number}: {section.title}...")
         try:
             code = generate_scene_code(
                 section, api_key=cfg.deepseek_api_key, model=model, base_url=cfg.deepseek_base_url,
             )
             scene_file.write_text(code)
+            scene_codes[section.number] = code
         except Exception as e:
             print(f"  Warning: failed to generate scene {section.number}: {e}")
             skipped.append(section.number)
 
-    # Step 4: Render scenes
-    rendered_videos = {}
+    # Step 4: Render still frames (only for diagram/animation sections)
+    still_images: dict[int, Path] = {}
     for section in sections:
         if section.number in skipped:
             continue
+        if not needs_manim_render(section):
+            continue  # code/math sections don't need Manim
         scene_file = scenes_dir / f"scene_{section.number:02d}.py"
-        video_out = video_dir / f"scene_{section.number:02d}.mp4"
+        img_out = images_dir / f"scene_{section.number:02d}.png"
         if not scene_file.exists():
             continue
-        if not force and is_fresh(video_out, [scene_file]):
-            rendered_videos[section.number] = video_out
+        if not force and is_fresh(img_out, [scene_file]):
+            still_images[section.number] = img_out
             continue
-        print(f"Rendering scene {section.number}...")
-        rr = render_scene(scene_file, video_dir, quality=quality)
-        if rr.ok:
-            if rr.path != video_out:
-                import shutil
-                shutil.copy2(rr.path, video_out)
-            rendered_videos[section.number] = video_out
+        print(f"Rendering still frame {section.number}...")
+        sr = render_still(scene_file, images_dir)
+        if sr.ok:
+            import shutil
+            if sr.path != img_out:
+                shutil.copy2(sr.path, img_out)
+            still_images[section.number] = img_out
         else:
-            print(f"  Render failed, retrying with fix...")
+            print(f"  Still render failed, retrying with fix...")
             try:
                 fixed = generate_scene_code(
                     section, api_key=cfg.deepseek_api_key, model=model, base_url=cfg.deepseek_base_url,
-                    error_context=rr.error,
+                    error_context=sr.error,
                 )
                 scene_file.write_text(fixed)
-                rr2 = render_scene(scene_file, video_dir, quality=quality)
-                if rr2.ok:
-                    if rr2.path != video_out:
-                        import shutil
-                        shutil.copy2(rr2.path, video_out)
-                    rendered_videos[section.number] = video_out
+                scene_codes[section.number] = fixed
+                sr2 = render_still(scene_file, images_dir)
+                if sr2.ok:
+                    import shutil
+                    if sr2.path != img_out:
+                        shutil.copy2(sr2.path, img_out)
+                    still_images[section.number] = img_out
                 else:
-                    print(f"  Warning: scene {section.number} skipped after retry failure")
-                    skipped.append(section.number)
+                    print(f"  Warning: still frame {section.number} skipped after retry")
             except Exception as e:
                 print(f"  Warning: retry failed for scene {section.number}: {e}")
-                skipped.append(section.number)
 
     # Step 5: Generate audio
-    audio_files = {}
+    audio_files: dict[int, Path] = {}
     for section in sections:
         if section.number in skipped:
             continue
@@ -258,36 +272,75 @@ def cmd_generate(args: argparse.Namespace, cfg: Config) -> None:
                 audio_files[section.number] = result
             else:
                 print(f"  Warning: no audio generated for scene {section.number}")
-                skipped.append(section.number)
         except Exception as e:
             print(f"  Warning: TTS failed for scene {section.number}: {e}")
-            skipped.append(section.number)
 
-    # Step 6: Composite
-    combined_clips = []
-    for section in sections:
-        if section.number in skipped:
-            continue
-        video = rendered_videos.get(section.number)
-        audio = audio_files.get(section.number)
-        if not video or not audio:
-            continue
-        combined = final_dir / f"combined_{section.number:02d}.mp4"
-        print(f"Compositing scene {section.number}...")
-        result = composite_scene(video, audio, combined)
-        if result:
-            combined_clips.append(result)
-        else:
-            skipped.append(section.number)
+    # Step 6: Build HTML slides (always)
+    slides_path = build_slides(
+        sections,
+        images=still_images,
+        audio_files=audio_files,
+        scene_codes=scene_codes,
+        output_dir=slides_dir,
+        topic_name=topic_name,
+    )
+    print(f"Slides: {slides_path}")
 
-    if combined_clips:
-        topic_slug = Path(args.topic).name
-        final_output = final_dir / f"{topic_slug}.mp4"
-        print("Concatenating final video...")
-        concatenate_scenes(combined_clips, final_output)
-        print(f"Done! Final video: {final_output}")
-    else:
-        print("No scenes rendered successfully.")
+    # Step 7: Optional full video pipeline
+    final_video: Path | None = None
+    if with_video:
+        rendered_videos: dict[int, Path] = {}
+        for section in sections:
+            if section.number in skipped:
+                continue
+            scene_file = scenes_dir / f"scene_{section.number:02d}.py"
+            video_out = video_dir / f"scene_{section.number:02d}.mp4"
+            if not scene_file.exists():
+                continue
+            if not force and is_fresh(video_out, [scene_file]):
+                rendered_videos[section.number] = video_out
+                continue
+            print(f"Rendering video scene {section.number}...")
+            rr = render_scene(scene_file, video_dir, quality=quality)
+            if rr.ok:
+                import shutil
+                if rr.path != video_out:
+                    shutil.copy2(rr.path, video_out)
+                rendered_videos[section.number] = video_out
+            else:
+                print(f"  Warning: video render failed for scene {section.number}")
+
+        combined_clips = []
+        for section in sections:
+            if section.number in skipped:
+                continue
+            video = rendered_videos.get(section.number)
+            audio = audio_files.get(section.number)
+            if not video or not audio:
+                continue
+            combined = final_dir / f"combined_{section.number:02d}.mp4"
+            print(f"Compositing scene {section.number}...")
+            result = composite_scene(video, audio, combined)
+            if result:
+                combined_clips.append(result)
+
+        if combined_clips:
+            final_video = final_dir / f"{topic_slug}.mp4"
+            print("Concatenating final video...")
+            concatenate_scenes(combined_clips, final_video)
+            print(f"Video: {final_video}")
+
+        # Rebuild slides with video link
+        if final_video and final_video.exists():
+            build_slides(
+                sections,
+                images=still_images,
+                audio_files=audio_files,
+                scene_codes=scene_codes,
+                output_dir=slides_dir,
+                topic_name=topic_name,
+                video_path=final_video,
+            )
 
     if skipped:
         print(f"Skipped scenes: {sorted(set(skipped))}")
@@ -312,10 +365,11 @@ def main() -> None:
     p_preview.add_argument("topic")
     p_preview.add_argument("--force", action="store_true")
 
-    p_gen = sub.add_parser("generate", help="Full pipeline")
+    p_gen = sub.add_parser("generate", help="Generate slides with audio (default). Use --video for full video.")
     p_gen.add_argument("topic")
     p_gen.add_argument("--quality", choices=["draft", "final"], default=None)
     p_gen.add_argument("--force", action="store_true")
+    p_gen.add_argument("--video", action="store_true", help="Also render full video and link from slides")
 
     args = parser.parse_args()
     cfg = Config()
